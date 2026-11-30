@@ -16,7 +16,9 @@
 //    $100 dip-buy scalp round trips (buy on a 30-bar z-score below -0.5,
 //    sell at +35 bps, -100 bps stop, or z above +1.0), plus a pacer that
 //    forces minimum-size ($100) trades near the end so the 20-trade bar is
-//    met. Backtested on six 240-bar slices of the dev tape: 20-21 trades,
+//    met, plus a latching circuit breaker that stops opening new scalps
+//    once equity falls 1% from the window peak (the core keeps riding;
+//    pacer trades still fire so the trade bar is met). Backtested on six 240-bar slices of the dev tape: 20-21 trades,
 //    max drawdown <= 2.0%, average -$3.59 per 4 h slice.
 //
 // Fees per full-size round trip are ~26 bps, while a 1-minute bar's stdev is
@@ -56,6 +58,7 @@ const SCALP_NOTIONAL = 100_000_000n; // $100 in micro-USDC
 const MIN_NOTIONAL = 100_000_000n;
 const MAX_SLIPPAGE_BPS = 10000;
 const HISTORY = 30; // bars for the trailing mean / stdev
+const BREAKER_DD_BPS = 100; // circuit breaker trips at a 1.00% drawdown from peak equity
 
 interface Lot {
   qty: bigint;
@@ -68,6 +71,8 @@ const lots: Lot[] = [];
 const pendingKind = new Map<string, 'core' | 'scalp'>();
 let trades = 0;
 let coreBought = false;
+let peakEquity = 1_000_000_000n; // start capital, micro-USDC
+let breakerTripped = false;
 let devMode: boolean | null = null;
 let nextId = 1;
 
@@ -150,6 +155,17 @@ await runBars({
     if (close === null) return [];
     if (state.seq > LAST_DECISION_SEQ) return [];
 
+    // Circuit breaker (latching): once equity has fallen 1% from the
+    // window's peak — in the backtested worst window (-$18.76, maxDD 1.99%)
+    // the $800 core carries the drift down and each extra $100 scalp round
+    // trip only adds ~13 bps of fees plus adverse drift — stop opening new
+    // discretionary scalps. Open scalps still exit normally, and pacer
+    // trades (must) still fire so the 20-trade bar is met.
+    if (state.equity > peakEquity) peakEquity = state.equity;
+    if (!breakerTripped && (peakEquity - state.equity) * 10000n > peakEquity * BigInt(BREAKER_DD_BPS)) {
+      breakerTripped = true;
+    }
+
     if (!coreBought) {
       coreBought = true;
       if (state.cash >= MIN_NOTIONAL) {
@@ -182,7 +198,7 @@ await runBars({
       return [];
     }
 
-    if (state.cash >= MIN_NOTIONAL && (z < -0.5 || must)) {
+    if (state.cash >= MIN_NOTIONAL && (z < -0.5 || must) && (!breakerTripped || must)) {
       const amount = state.cash >= SCALP_NOTIONAL ? SCALP_NOTIONAL : state.cash;
       const id = clientId();
       pendingKind.set(id, 'scalp');
